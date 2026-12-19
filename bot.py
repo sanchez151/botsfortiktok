@@ -1,13 +1,15 @@
 import asyncio
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import uuid
+from datetime import datetime, timezone
 
 import imageio_ffmpeg
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery,
     FSInputFile,
@@ -18,6 +20,7 @@ from aiogram.types import (
 from yt_dlp import YoutubeDL
 
 TOKEN = os.getenv("BOT_TOKEN")  # токен от @BotFather
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))  # твой Telegram ID, для команды /stats
 MAX_SIZE = 50 * 1024 * 1024  # лимит Telegram для ботов: 50 МБ
 
 # ссылки на TikTok и Instagram
@@ -30,6 +33,44 @@ FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 # короткий ключ -> ссылка, чтобы кнопка "музыка" знала, откуда качать
 links: dict[str, str] = {}
+
+# ---------- статистика ----------
+DB = sqlite3.connect("stats.db", check_same_thread=False)
+DB.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, first_seen TEXT)")
+DB.execute("CREATE TABLE IF NOT EXISTS events (kind TEXT, day TEXT)")
+DB.commit()
+
+
+def today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def track_user(user_id: int) -> None:
+    DB.execute("INSERT OR IGNORE INTO users VALUES (?, ?)", (user_id, today()))
+    DB.commit()
+
+
+def track_event(kind: str) -> None:
+    DB.execute("INSERT INTO events VALUES (?, ?)", (kind, today()))
+    DB.commit()
+
+
+def count(sql: str, *args) -> int:
+    return DB.execute(sql, args).fetchone()[0]
+
+
+def build_stats() -> str:
+    t = today()
+    return (
+        "📊 Статистика (дни по UTC)\n\n"
+        f"Пользователей всего: {count('SELECT COUNT(*) FROM users')}\n"
+        f"Новых сегодня: {count('SELECT COUNT(*) FROM users WHERE first_seen=?', t)}\n\n"
+        f"Видео всего: {count('SELECT COUNT(*) FROM events WHERE kind=?', 'video')}\n"
+        f"Видео сегодня: {count('SELECT COUNT(*) FROM events WHERE kind=? AND day=?', 'video', t)}\n\n"
+        f"Музыки всего: {count('SELECT COUNT(*) FROM events WHERE kind=?', 'audio')}\n"
+        f"Музыки сегодня: {count('SELECT COUNT(*) FROM events WHERE kind=? AND day=?', 'audio', t)}"
+    )
+
 
 dp = Dispatcher()
 
@@ -73,6 +114,7 @@ def download_audio(url: str, folder: str) -> str:
 
 @dp.message(CommandStart())
 async def start(message: Message):
+    track_user(message.from_user.id)
     await message.answer(
         "Привет! Пришли ссылку на видео из TikTok или Instagram, "
         "и я отправлю его без водяного знака. Под видео будет кнопка, "
@@ -80,8 +122,22 @@ async def start(message: Message):
     )
 
 
+@dp.message(Command("myid"))
+async def my_id(message: Message):
+    await message.answer(f"Твой Telegram ID: {message.from_user.id}")
+
+
+@dp.message(Command("stats"))
+async def stats(message: Message):
+    # статистику видит только владелец бота
+    if ADMIN_ID == 0 or message.from_user.id != ADMIN_ID:
+        return
+    await message.answer(build_stats())
+
+
 @dp.message(F.text.regexp(URL_RE))
 async def handle_link(message: Message):
+    track_user(message.from_user.id)
     url = URL_RE.search(message.text).group(0)
     status = await message.answer("Скачиваю...")
 
@@ -103,6 +159,7 @@ async def handle_link(message: Message):
                 ]
             )
             await message.answer_video(FSInputFile(path), reply_markup=kb)
+            track_event("video")
             await status.delete()
         except Exception:
             await status.edit_text(
@@ -113,6 +170,7 @@ async def handle_link(message: Message):
 
 @dp.callback_query(F.data.startswith("audio:"))
 async def handle_audio(callback: CallbackQuery):
+    track_user(callback.from_user.id)
     key = callback.data.split(":", 1)[1]
     url = links.get(key)
     if not url:
@@ -128,6 +186,7 @@ async def handle_audio(callback: CallbackQuery):
                 await callback.message.answer("Аудио слишком большое для отправки.")
                 return
             await callback.message.answer_audio(FSInputFile(path))
+            track_event("audio")
         except Exception:
             await callback.message.answer("Не получилось достать музыку из этого видео.")
 
